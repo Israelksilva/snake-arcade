@@ -10,7 +10,8 @@
             --grid-dark: #11141b;
             --grid-light: #161b22;
             --primary-green: #2ecc71;
-            --text-gray: #4a4d53;
+            --text-gray: #8b949e;
+            --board: min(400px, calc(100vw - 32px), calc(100vh - 170px));
         }
 
         body {
@@ -21,13 +22,16 @@
             flex-direction: column;
             align-items: center;
             justify-content: center;
-            height: 100vh;
+            min-height: 100vh;
+            min-height: 100dvh;
             margin: 0;
+            padding: 16px;
+            box-sizing: border-box;
         }
 
         /* Cabeçalho */
         .header {
-            width: 400px;
+            width: var(--board);
             display: flex;
             justify-content: space-between;
             align-items: flex-end;
@@ -43,14 +47,15 @@
         /* Container do Jogo */
         .game-wrapper {
             position: relative;
-            width: 400px;
-            height: 400px;
+            width: var(--board);
+            height: var(--board);
+            touch-action: none;
             border-radius: 15px;
             overflow: hidden;
             border: 1px solid #1f232b;
         }
 
-        canvas { display: block; }
+        canvas { display: block; width: 100%; height: 100%; }
 
         /* Overlays */
         .overlay {
@@ -82,8 +87,10 @@
         .new-record { color: var(--text-gray); font-size: 12px; margin-bottom: 25px; }
 
         /* Rodapé Controles */
-        .footer-keys { margin-top: 20px; display: flex; gap: 8px; }
-        .key { width: 30px; height: 30px; border: 1px solid #1f232b; border-radius: 6px; display: flex; align-items: center; justify-content: center; color: var(--text-gray); font-size: 12px; }
+        .key:active { border-color: var(--primary-green); color: var(--primary-green); }
+        .hint { margin: 10px 0 0; color: var(--text-gray); font-size: 11px; text-align: center; }
+        .footer-keys { margin-top: 16px; display: flex; gap: 8px; }
+        .key { background: none; font-family: inherit; padding: 0; cursor: pointer; touch-action: manipulation; width: 44px; height: 44px; border: 1px solid #1f232b; border-radius: 6px; display: flex; align-items: center; justify-content: center; color: var(--text-gray); font-size: 12px; }
     </style>
 </head>
 <body>
@@ -94,7 +101,7 @@
             <span>CLÁSSICO REIMAGINADO</span>
         </div>
         <div class="score-container">
-            <div class="score-box"><label>PONTOS</label><span id="pts">000</span></div>
+            <div class="score-box"><label>PONTOS</label><span id="pts" aria-live="polite">000</span></div>
             <div class="score-box"><label>MELHOR</label><span id="best">000</span></div>
         </div>
     </div>
@@ -104,8 +111,12 @@
             <button class="btn-play" onclick="init()">INICIAR JOGO</button>
         </div>
 
+        <div id="pause-screen" class="overlay hidden">
+            <button class="btn-play" onclick="togglePause()">CONTINUAR</button>
+        </div>
+
         <div id="over-screen" class="overlay hidden">
-            <span class="game-over-text">GAME OVER</span>
+            <span id="over-title" class="game-over-text">GAME OVER</span>
             <span id="res-score" class="final-score">0</span>
             <span id="record-msg" class="new-record">Novo recorde!</span>
             <button class="btn-play" onclick="init()">JOGAR NOVAMENTE</button>
@@ -115,102 +126,214 @@
     </div>
 
     <div class="footer-keys">
-        <div class="key">↑</div><div class="key">←</div><div class="key">↓</div><div class="key">→</div>
+        <button class="key" data-dir="UP" aria-label="Cima">↑</button>
+        <button class="key" data-dir="LEFT" aria-label="Esquerda">←</button>
+        <button class="key" data-dir="DOWN" aria-label="Baixo">↓</button>
+        <button class="key" data-dir="RIGHT" aria-label="Direita">→</button>
     </div>
+    <p class="hint">Setas ou WASD movem · Espaço pausa · No celular, deslize no tabuleiro</p>
 
     <script>
         const canvas = document.getElementById('stage');
         const ctx = canvas.getContext('2d');
-        const size = 20;
-        let snake, food, dir, score, loop;
-        let best = localStorage.getItem('snakeBest') || 0;
-        document.getElementById('best').innerText = best.toString().padStart(3, '0');
+        const SIZE = 20;
+        const CELLS = canvas.width / SIZE;
+        const START_DELAY = 130;
+        const MIN_DELAY = 70;
+        const DIRS = { UP: [0, -1], DOWN: [0, 1], LEFT: [-1, 0], RIGHT: [1, 0] };
+        const OPPOSITE = { UP: 'DOWN', DOWN: 'UP', LEFT: 'RIGHT', RIGHT: 'LEFT' };
+        const KEYS = { arrowup: 'UP', w: 'UP', arrowdown: 'DOWN', s: 'DOWN',
+                       arrowleft: 'LEFT', a: 'LEFT', arrowright: 'RIGHT', d: 'RIGHT' };
 
-        function drawGrid() {
-            for (let i = 0; i < 20; i++) {
-                for (let j = 0; j < 20; j++) {
-                    ctx.fillStyle = (i + j) % 2 === 0 ? '#11141b' : '#13171f';
-                    ctx.fillRect(i * size, j * size, size, size);
-                }
-            }
+        const $ = id => document.getElementById(id);
+        const format = n => String(n).padStart(3, '0');
+
+        let snake = [], food = null, dir = 'UP', queue = [], score = 0;
+        let timer = null, state = 'idle'; // idle | playing | paused | over
+        let best = loadBest();
+        $('best').textContent = format(best);
+
+        // Skins opcionais: se o arquivo não existir, desenha a forma padrão
+        const skins = {};
+        ['cabeca', 'corpo', 'comida'].forEach(name => {
+            const img = new Image();
+            img.onload = () => { skins[name] = img; draw(); };
+            img.src = name + '.png';
+        });
+
+        function loadBest() {
+            try { return Number(localStorage.getItem('snakeBest')) || 0; }
+            catch { return 0; }
         }
 
+        function saveBest() {
+            try { localStorage.setItem('snakeBest', best); }
+            catch { /* armazenamento bloqueado: o recorde vale só nesta sessão */ }
+        }
+
+        // Sorteia apenas entre as casas livres
         function spawnFood() {
-            food = { x: Math.floor(Math.random() * 20) * size, y: Math.floor(Math.random() * 20) * size };
-            if (snake.some(s => s.x === food.x && s.y === food.y)) spawnFood();
+            const free = [];
+            for (let x = 0; x < CELLS; x++) {
+                for (let y = 0; y < CELLS; y++) {
+                    if (!snake.some(s => s.x === x && s.y === y)) free.push({ x, y });
+                }
+            }
+            food = free[Math.floor(Math.random() * free.length)] || null;
         }
 
         function init() {
-            snake = [{x: 10*size, y: 10*size}, {x: 10*size, y: 11*size}, {x: 10*size, y: 12*size}];
-            dir = 'UP'; score = 0;
-            document.getElementById('pts').innerText = "000";
-            document.getElementById('start-screen').classList.add('hidden');
-            document.getElementById('over-screen').classList.add('hidden');
+            snake = [{ x: 10, y: 10 }, { x: 10, y: 11 }, { x: 10, y: 12 }];
+            dir = 'UP'; queue = []; score = 0; state = 'playing';
+            $('pts').textContent = format(0);
+            ['start-screen', 'over-screen', 'pause-screen'].forEach(id => $(id).classList.add('hidden'));
+            document.activeElement.blur();
             spawnFood();
-            if(loop) clearInterval(loop);
-            loop = setInterval(game, 120);
+            draw();
+            schedule();
         }
 
-        document.addEventListener('keydown', e => {
-            if (e.key === 'ArrowUp' && dir !== 'DOWN') dir = 'UP';
-            if (e.key === 'ArrowDown' && dir !== 'UP') dir = 'DOWN';
-            if (e.key === 'ArrowLeft' && dir !== 'RIGHT') dir = 'LEFT';
-            if (e.key === 'ArrowRight' && dir !== 'LEFT') dir = 'RIGHT';
-        });
+        function schedule() {
+            clearTimeout(timer);
+            // acelera um pouco a cada fruta
+            timer = setTimeout(step, Math.max(MIN_DELAY, START_DELAY - score * 3));
+        }
 
-        function game() {
-            let head = { ...snake[0] };
-            if (dir === 'UP') head.y -= size;
-            if (dir === 'DOWN') head.y += size;
-            if (dir === 'LEFT') head.x -= size;
-            if (dir === 'RIGHT') head.x += size;
+        // Fila de comandos: evita inverter a direção com duas teclas no mesmo passo
+        function turn(next) {
+            if (state !== 'playing') return;
+            const last = queue.length ? queue[queue.length - 1] : dir;
+            if (next !== last && next !== OPPOSITE[last] && queue.length < 2) queue.push(next);
+        }
 
-            if (head.x < 0 || head.x >= 400 || head.y < 0 || head.y >= 400 || snake.some(s => s.x === head.x && s.y === head.y)) {
-                clearInterval(loop);
-                document.getElementById('res-score').innerText = score;
-                document.getElementById('record-msg').style.visibility = score > best ? 'visible' : 'hidden';
-                if (score > best) {
-                    best = score;
-                    localStorage.setItem('snakeBest', best);
-                    document.getElementById('best').innerText = best.toString().padStart(3, '0');
-                }
-                document.getElementById('over-screen').classList.remove('hidden');
-                return;
+        function togglePause() {
+            if (state === 'playing') {
+                state = 'paused';
+                clearTimeout(timer);
+                $('pause-screen').classList.remove('hidden');
+            } else if (state === 'paused') {
+                state = 'playing';
+                $('pause-screen').classList.add('hidden');
+                document.activeElement.blur();
+                schedule();
+            }
+        }
+
+        function step() {
+            dir = queue.shift() || dir;
+            const head = { x: snake[0].x + DIRS[dir][0], y: snake[0].y + DIRS[dir][1] };
+            const eating = food && head.x === food.x && head.y === food.y;
+            // a ponta da cauda sai do lugar neste passo, a menos que a cobra coma
+            const body = eating ? snake : snake.slice(0, -1);
+
+            if (head.x < 0 || head.x >= CELLS || head.y < 0 || head.y >= CELLS ||
+                body.some(s => s.x === head.x && s.y === head.y)) {
+                return gameOver('GAME OVER');
             }
 
             snake.unshift(head);
-            if (head.x === food.x && head.y === food.y) {
+            if (eating) {
                 score++;
-                document.getElementById('pts').innerText = score.toString().padStart(3, '0');
+                $('pts').textContent = format(score);
                 spawnFood();
             } else {
                 snake.pop();
             }
 
-            drawGrid();
+            draw();
+            if (!food) return gameOver('VOCÊ VENCEU!');
+            schedule();
+        }
 
-            // Desenhar Comida
-            ctx.fillStyle = '#f85149';
-            ctx.shadowBlur = 10; ctx.shadowColor = '#f85149';
-            ctx.beginPath(); ctx.arc(food.x + 10, food.y + 10, 6, 0, 7); ctx.fill();
-            ctx.shadowBlur = 0;
+        function gameOver(title) {
+            state = 'over';
+            clearTimeout(timer);
+            const record = score > best;
+            if (record) {
+                best = score;
+                saveBest();
+                $('best').textContent = format(best);
+            }
+            $('over-title').textContent = title;
+            $('res-score').textContent = score;
+            $('record-msg').style.visibility = record ? 'visible' : 'hidden';
+            $('over-screen').classList.remove('hidden');
+        }
 
-            // Desenhar Cobra
-            snake.forEach((s, i) => {
-                ctx.fillStyle = i === 0 ? '#42e38a' : '#2ecc71';
-                ctx.beginPath();
-                ctx.roundRect(s.x + 1, s.y + 1, size - 2, size - 2, 4);
-                ctx.fill();
+        function drawCell(cell, skin, fallback) {
+            const x = cell.x * SIZE, y = cell.y * SIZE;
+            if (skin) return ctx.drawImage(skin, x, y, SIZE, SIZE);
+            fallback(x, y);
+        }
 
-                // Olhinhos na cabeça
-                if (i === 0) {
-                    ctx.fillStyle = 'white';
-                    ctx.beginPath(); ctx.arc(s.x + 6, s.y + 7, 2, 0, 7); ctx.fill();
-                    ctx.beginPath(); ctx.arc(s.x + 14, s.y + 7, 2, 0, 7); ctx.fill();
+        function draw() {
+            for (let i = 0; i < CELLS; i++) {
+                for (let j = 0; j < CELLS; j++) {
+                    ctx.fillStyle = (i + j) % 2 === 0 ? '#11141b' : '#13171f';
+                    ctx.fillRect(i * SIZE, j * SIZE, SIZE, SIZE);
                 }
+            }
+
+            if (food) drawCell(food, skins.comida, (x, y) => {
+                ctx.fillStyle = ctx.shadowColor = '#f85149';
+                ctx.shadowBlur = 10;
+                ctx.beginPath(); ctx.arc(x + 10, y + 10, 6, 0, Math.PI * 2); ctx.fill();
+                ctx.shadowBlur = 0;
+            });
+
+            snake.forEach((s, i) => drawCell(s, i === 0 ? skins.cabeca : skins.corpo, (x, y) => {
+                ctx.fillStyle = i === 0 ? '#42e38a' : '#2ecc71';
+                ctx.beginPath(); ctx.roundRect(x + 1, y + 1, SIZE - 2, SIZE - 2, 4); ctx.fill();
+                if (i === 0) drawEyes(x, y);
+            }));
+        }
+
+        // Os olhos acompanham a direção
+        function drawEyes(x, y) {
+            const [dx, dy] = DIRS[dir];
+            ctx.fillStyle = 'white';
+            [-4, 4].forEach(side => {
+                ctx.beginPath();
+                ctx.arc(x + 10 + dx * 3 + dy * side, y + 10 + dy * 3 + dx * side, 2, 0, Math.PI * 2);
+                ctx.fill();
             });
         }
-        drawGrid(); // Inicial
+
+        document.addEventListener('keydown', e => {
+            if (e.ctrlKey || e.metaKey || e.altKey) return;
+            const key = e.key.toLowerCase();
+            if (KEYS[key]) {
+                e.preventDefault();
+                turn(KEYS[key]);
+            } else if (key === ' ' || key === 'p') {
+                if (e.target.tagName === 'BUTTON') return; // o próprio botão já responde
+                e.preventDefault();
+                if (state === 'idle' || state === 'over') { if (!e.repeat) init(); }
+                else togglePause();
+            }
+        });
+
+        document.querySelectorAll('.key').forEach(btn =>
+            btn.addEventListener('pointerdown', () => turn(btn.dataset.dir)));
+
+        // Deslizar no tabuleiro (celular)
+        const board = document.querySelector('.game-wrapper');
+        let touch = null;
+        board.addEventListener('pointerdown', e => { touch = { x: e.clientX, y: e.clientY }; });
+        board.addEventListener('pointermove', e => {
+            if (!touch) return;
+            const dx = e.clientX - touch.x, dy = e.clientY - touch.y;
+            if (Math.max(Math.abs(dx), Math.abs(dy)) < 24) return;
+            turn(Math.abs(dx) > Math.abs(dy) ? (dx > 0 ? 'RIGHT' : 'LEFT') : (dy > 0 ? 'DOWN' : 'UP'));
+            touch = { x: e.clientX, y: e.clientY };
+        });
+        ['pointerup', 'pointercancel'].forEach(t => window.addEventListener(t, () => { touch = null; }));
+
+        document.addEventListener('visibilitychange', () => {
+            if (document.hidden && state === 'playing') togglePause();
+        });
+
+        draw();
     </script>
 </body>
 </html>
